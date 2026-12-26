@@ -1,0 +1,18 @@
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor & IDE directories
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local environment & logs
+.env
+.env.local
+*.log
+
+# Optional local tooling caches (never ignore PWA or frontend assets)
+node_modules/

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Kosmo Living Dashboard Icon">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="55%" stop-color="#312e81"/>
+      <stop offset="100%" stop-color="#7c2d12"/>
+    </linearGradient>
+    <radialGradient id="sun" cx="42%" cy="38%" r="52%">
+      <stop offset="0%" stop-color="#fef3c7"/>
+      <stop offset="48%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#ea580c"/>
+    </radialGradient>
+    <linearGradient id="horizon" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#fde68a" stop-opacity="0.15"/>
+      <stop offset="50%" stop-color="#fef3c7" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#fde68a" stop-opacity="0.15"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="118" fill="url(#bg)"/>
+  <circle cx="256" cy="228" r="108" fill="url(#sun)"/>
+  <path d="M96 318 C164 282, 348 282, 416 318" fill="none" stroke="url(#horizon)" stroke-width="18" stroke-linecap="round"/>
+  <path d="M138 364 C194 342, 318 342, 374 364" fill="none" stroke="#fed7aa" stroke-opacity="0.55" stroke-width="12" stroke-linecap="round"/>
+  <circle cx="364" cy="142" r="14" fill="#fef3c7" opacity="0.9"/>
+  <circle cx="148" cy="162" r="8" fill="#fde68a" opacity="0.7"/>
+</svg>
