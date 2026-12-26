@@ -6,7 +6,7 @@
  * in-app "New update available — Tap to refresh" banner cleanly.
  */
 
-const APP_VERSION = 'v1.2.0';
+const APP_VERSION = 'v1.3.0';
 const CACHE_NAME = `kosmo-living-dashboard-${APP_VERSION}`;
 const FONT_CACHE_NAME = 'kosmo-fonts-v1';
 
@@ -14,6 +14,7 @@ const APP_SHELL_ASSETS = [
   './',
   './index.html',
   './styles.css',
+  './config.js',
   './storage.js',
   './app.js',
   './manifest.json',

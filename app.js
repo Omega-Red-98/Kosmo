@@ -7,14 +7,19 @@
 import {
   addDaysToLocalDate,
   exportBackupJson,
+  flushPendingSync,
   generateUUID,
   getLocalDateString,
   getStorageUsageBytes,
+  getSyncInfo,
+  initCloudSync,
   loadState,
   mergeStates,
   migrateData,
   normalizeSafeUrl,
   saveState,
+  signInWithGoogle,
+  signOutCloud,
   syncDailyStreak,
   validateAndMigrateBackup,
 } from './storage.js';
@@ -91,6 +96,8 @@ function cacheDom() {
 
   dom.greetingText = document.getElementById('greeting-text');
   dom.dateText = document.getElementById('date-text');
+  dom.headerSyncStatus = document.getElementById('header-sync-status');
+  dom.headerSyncLabel = document.getElementById('header-sync-label');
   dom.dayProgressText = document.getElementById('day-progress-text');
   dom.dayProgressBar = document.getElementById('day-progress-bar');
   dom.dayProgressFill = document.getElementById('day-progress-fill');
@@ -153,6 +160,14 @@ function cacheDom() {
   dom.closeSettingsBtn = document.getElementById('close-settings-btn');
   dom.drawerBackdrop = document.getElementById('drawer-backdrop');
   dom.settingsDrawer = document.getElementById('settings-drawer');
+  dom.drawerSyncStatus = document.getElementById('drawer-sync-status');
+  dom.drawerSyncLabel = document.getElementById('drawer-sync-label');
+  dom.syncAccountText = document.getElementById('sync-account-text');
+  dom.googleSigninBtn = document.getElementById('google-signin-btn');
+  dom.syncSignedInActions = document.getElementById('sync-signed-in-actions');
+  dom.syncNowBtn = document.getElementById('sync-now-btn');
+  dom.googleSignoutBtn = document.getElementById('google-signout-btn');
+
   dom.exportBackupBtn = document.getElementById('export-backup-btn');
   dom.importBackupInput = document.getElementById('import-backup-input');
   dom.storageUsageText = document.getElementById('storage-usage-text');
@@ -1691,8 +1706,88 @@ function updateStorageUsageReadout() {
   dom.storageUsageText.textContent = `Storage: ${kb} KB used • Schema v${state?.schemaVersion || 1}`;
 }
 
+function renderSyncStatus(info = getSyncInfo()) {
+  if (!info) return;
+
+  if (dom.headerSyncStatus && dom.headerSyncLabel) {
+    dom.headerSyncStatus.setAttribute('data-sync-state', info.status);
+    dom.headerSyncLabel.textContent = info.label;
+  }
+
+  if (dom.drawerSyncStatus && dom.drawerSyncLabel) {
+    dom.drawerSyncStatus.setAttribute('data-sync-state', info.status);
+    dom.drawerSyncLabel.textContent = info.label;
+  }
+
+  if (dom.syncAccountText && dom.googleSigninBtn && dom.syncSignedInActions) {
+    if (info.user) {
+      const identity = info.user.email || info.user.displayName || 'Google account';
+      const syncedSuffix = info.lastSyncedAt
+        ? ` • Last synced ${new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(new Date(info.lastSyncedAt))}`
+        : '';
+      dom.syncAccountText.textContent = `Signed in as ${identity}${syncedSuffix}`;
+      dom.googleSigninBtn.hidden = true;
+      dom.syncSignedInActions.hidden = false;
+    } else if (!info.configured) {
+      dom.syncAccountText.textContent =
+        'Cloud sync is ready when you add your Firebase Web config to config.js (see README.md). All changes stay saved locally.';
+      dom.googleSigninBtn.hidden = false;
+      dom.syncSignedInActions.hidden = true;
+    } else {
+      dom.syncAccountText.textContent =
+        'Sign in with Google to merge and sync tasks, library items, and streaks across Windows and Android.';
+      dom.googleSigninBtn.hidden = false;
+      dom.syncSignedInActions.hidden = true;
+    }
+  }
+}
+
+function handleIncomingCloudState(nextState) {
+  state = nextState;
+  rediscoverItemId = null;
+  openRolloverTaskId = null;
+  editingTaskId = null;
+  editingLibraryId = null;
+  applyTheme();
+  renderMoodPills();
+  updateAmbientHeader();
+  renderTasks();
+  renderLibrary();
+  updateStorageUsageReadout();
+}
+
+async function handleGoogleSignIn() {
+  const result = await signInWithGoogle();
+  if (!result.ok) {
+    showToast(result.error || 'Could not sign in with Google.', { variant: 'error', duration: 5500 });
+    return;
+  }
+  showToast('Signed in — merging local and cloud data…', { variant: 'success' });
+}
+
+async function handleSyncNow() {
+  const ok = await flushPendingSync();
+  if (ok) {
+    showToast('Cloud sync complete.', { variant: 'success' });
+  } else {
+    const info = getSyncInfo();
+    showToast(
+      info.status === 'offline'
+        ? 'Offline — changes are saved locally and will sync automatically when online.'
+        : 'Sync deferred — changes remain safely saved locally.',
+      { variant: 'info' }
+    );
+  }
+}
+
+async function handleGoogleSignOut() {
+  await signOutCloud();
+  showToast('Signed out. Your local data remains safely stored on this device.');
+}
+
 function openSettingsDrawer() {
   updateStorageUsageReadout();
+  renderSyncStatus();
   dom.drawerBackdrop.hidden = false;
   dom.settingsDrawer.hidden = false;
   dom.closeSettingsBtn.focus();
@@ -1990,11 +2085,15 @@ function bindEvents() {
     renderLibrary();
   });
 
-  // Settings drawer & backups
+  // Settings drawer, cloud sync & backups
   dom.settingsBtn.addEventListener('click', openSettingsDrawer);
   dom.mobileSettingsBtn.addEventListener('click', openSettingsDrawer);
+  dom.headerSyncStatus.addEventListener('click', openSettingsDrawer);
   dom.closeSettingsBtn.addEventListener('click', closeSettingsDrawer);
   dom.drawerBackdrop.addEventListener('click', closeSettingsDrawer);
+  dom.googleSigninBtn.addEventListener('click', handleGoogleSignIn);
+  dom.syncNowBtn.addEventListener('click', handleSyncNow);
+  dom.googleSignoutBtn.addEventListener('click', handleGoogleSignOut);
   dom.exportBackupBtn.addEventListener('click', handleExportBackup);
   dom.importBackupInput.addEventListener('change', handleImportBackup);
   dom.importMergeBtn.addEventListener('click', () => applyImportedState('merge'));
@@ -2046,6 +2145,13 @@ function init() {
 
   // Refresh ambient clock, day progress, and local-date rollover every 30s
   setInterval(updateAmbientHeader, 30000);
+
+  // Initialize offline-first cloud sync queue and status listeners
+  initCloudSync({
+    onStateChange: handleIncomingCloudState,
+    onStatusChange: renderSyncStatus,
+    onNotice: (message, variant) => showToast(message, { variant: variant || 'info', duration: 6000 }),
+  });
 
   registerServiceWorker();
 }

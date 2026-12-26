@@ -1,13 +1,19 @@
 /**
  * storage.js — Isolated persistence, schema migrations, local-date streak engine,
- * and JSON backup validation for Kosmo Living Dashboard.
+ * JSON backup validation, and offline-first Firebase Firestore cloud sync for Kosmo.
  *
- * All localStorage reads/writes live exclusively in this module so Phase 2
- * cloud sync can replace or wrap these functions without modifying UI code.
+ * All localStorage and Firestore reads/writes live exclusively in this module so UI code
+ * stays decoupled from storage and cloud transport details.
  */
 
+import { FIREBASE_CONFIG, isFirebaseConfigured } from './config.js';
+
 export const STORAGE_KEY = 'living_dashboard_data';
+export const SYNC_META_KEY = 'living_dashboard_sync_meta';
 export const CURRENT_SCHEMA_VERSION = 1;
+const FIREBASE_SDK_VERSION = '11.6.1';
+const MAX_FIRESTORE_DOC_BYTES = 950 * 1024; // Safety headroom under Firestore 1 MiB limit
+const SYNC_DEBOUNCE_MS = 800;
 
 export const VALID_THEMES = ['auto', 'morning', 'day', 'sunset', 'night'];
 export const VALID_HORIZONS = ['day', 'week', 'month', 'year'];
@@ -522,8 +528,8 @@ export function loadState() {
 
     const parsed = JSON.parse(raw);
     const migrated = migrateData(parsed);
-    // Persist migrated shape gently if schema or rollover changed
-    saveState(migrated);
+    // Persist migrated shape gently if schema or rollover changed (without queueing a cloud write on boot)
+    saveState(migrated, { skipCloudQueue: true });
     return { state: migrated, seeded: false, warning: null };
   } catch (err) {
     console.warn('Kosmo storage recovery triggered:', err);
@@ -537,14 +543,19 @@ export function loadState() {
 }
 
 /**
- * Persists the complete state object to localStorage with QuotaExceededError protection.
+ * Persists the complete state object to localStorage first (instant offline-first write)
+ * with QuotaExceededError protection, then queues a background cloud sync if signed in.
  * @param {object} state
+ * @param {{ skipCloudQueue?: boolean }} [options]
  * @returns {{ ok: boolean, error?: string, message?: string }}
  */
-export function saveState(state) {
+export function saveState(state, options = {}) {
   try {
     const serialized = JSON.stringify(state);
     window.localStorage.setItem(STORAGE_KEY, serialized);
+    if (!options.skipCloudQueue) {
+      queueCloudSync(state);
+    }
     return { ok: true };
   } catch (err) {
     const isQuota =
@@ -649,20 +660,28 @@ export function validateAndMigrateBackup(jsonText) {
 }
 
 /**
- * Merges an imported backup state into the current state non-destructively by UUID,
- * keeping the record with the newer updatedAt timestamp and unioning streak history.
+ * Conflict-safe merge engine for both Backup Import and Cloud Sync.
+ * - Syncs tasks and library items non-destructively by UUID.
+ * - Newest updatedAt timestamp wins; on exact tie, deleted: true tombstone wins so
+ *   deleted items never resurrect from an offline cache.
+ * - Unions streak history and runs the result through migrateData().
  * @param {object} currentState
- * @param {object} importedState
+ * @param {object} incomingState
  * @returns {object}
  */
-export function mergeStates(currentState, importedState) {
+export function mergeStates(currentState, incomingState) {
   const base = migrateData(currentState);
-  const incoming = migrateData(importedState);
+  const incoming = migrateData(incomingState);
 
-  const pickNewer = (existing, candidate) => {
-    const existingTime = Date.parse(existing.updatedAt || existing.createdAt || '') || 0;
-    const candidateTime = Date.parse(candidate.updatedAt || candidate.createdAt || '') || 0;
-    return candidateTime >= existingTime ? candidate : existing;
+  const pickWinner = (localItem, remoteItem) => {
+    const localTime = Date.parse(localItem.updatedAt || localItem.createdAt || '') || 0;
+    const remoteTime = Date.parse(remoteItem.updatedAt || remoteItem.createdAt || '') || 0;
+    if (remoteTime > localTime) return remoteItem;
+    if (localTime > remoteTime) return localItem;
+    // Exact timestamp tie: prefer soft-delete tombstone so deletions never resurrect
+    if (remoteItem.deleted && !localItem.deleted) return remoteItem;
+    if (localItem.deleted && !remoteItem.deleted) return localItem;
+    return localItem;
   };
 
   const mergeById = (baseList, incomingList) => {
@@ -672,7 +691,7 @@ export function mergeStates(currentState, importedState) {
     }
     for (const item of incomingList) {
       if (map.has(item.id)) {
-        map.set(item.id, pickNewer(map.get(item.id), item));
+        map.set(item.id, pickWinner(map.get(item.id), item));
       } else {
         map.set(item.id, item);
       }
@@ -698,6 +717,497 @@ export function mergeStates(currentState, importedState) {
 
   syncDailyStreak(combined);
   return combined;
+}
+
+/**
+ * Compares two migrated states for data-content equivalence (tasks, library, streak history)
+ * to avoid unnecessary cloud write loops.
+ * @param {object} a
+ * @param {object} b
+ * @returns {boolean}
+ */
+function buildDataFingerprint(state) {
+  const sortById = (arr) => [...(arr || [])].sort((x, y) => String(x.id).localeCompare(String(y.id)));
+  return JSON.stringify({
+    schemaVersion: state?.schemaVersion || CURRENT_SCHEMA_VERSION,
+    tasks: sortById(state?.tasks),
+    library: sortById(state?.library),
+    streakHistory: [...(state?.streak?.history || [])].sort(),
+  });
+}
+
+/* ==========================================================================
+   OFFLINE-FIRST CLOUD SYNC ENGINE (FIREBASE AUTH + FIRESTORE)
+   ========================================================================== */
+
+const CLIENT_INSTANCE_ID = generateUUID();
+
+let syncCallbacks = {
+  onStateChange: null,
+  onStatusChange: null,
+  onNotice: null,
+};
+
+let firebaseModules = null;
+let firebaseInitPromise = null;
+let firebaseApp = null;
+let firebaseAuth = null;
+let firebaseDb = null;
+let currentUser = null;
+let unsubscribeSnapshot = null;
+let syncDebounceTimer = null;
+let syncInFlight = false;
+let lastWriteToken = null;
+let latestQueuedState = null;
+
+function readSyncMeta() {
+  try {
+    const raw = window.localStorage.getItem(SYNC_META_KEY);
+    if (!raw) return { pendingSync: false, lastSyncedAt: null };
+    const parsed = JSON.parse(raw);
+    return {
+      pendingSync: Boolean(parsed.pendingSync),
+      lastSyncedAt: typeof parsed.lastSyncedAt === 'string' ? parsed.lastSyncedAt : null,
+    };
+  } catch {
+    return { pendingSync: false, lastSyncedAt: null };
+  }
+}
+
+function writeSyncMeta(patch) {
+  const next = { ...readSyncMeta(), ...patch };
+  try {
+    window.localStorage.setItem(SYNC_META_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore meta write errors if storage is tight
+  }
+  return next;
+}
+
+let syncStatusState = {
+  status: typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'local',
+  label: typeof navigator !== 'undefined' && navigator.onLine === false ? 'Offline (Saved Locally)' : 'Local Only',
+  user: null,
+  configured: isFirebaseConfigured(),
+  pendingSync: readSyncMeta().pendingSync,
+  lastSyncedAt: readSyncMeta().lastSyncedAt,
+};
+
+const SYNC_STATUS_LABELS = {
+  synced: 'Synced',
+  syncing: 'Syncing...',
+  offline: 'Offline (Saved Locally)',
+  local: 'Local Only',
+  error: 'Sync Paused (Saved Locally)',
+};
+
+function emitSyncStatus(statusOverride) {
+  const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+  const meta = readSyncMeta();
+  let nextStatus = statusOverride;
+
+  if (!nextStatus) {
+    if (!isOnline) {
+      nextStatus = 'offline';
+    } else if (!currentUser) {
+      nextStatus = 'local';
+    } else if (syncInFlight || meta.pendingSync) {
+      nextStatus = 'syncing';
+    } else {
+      nextStatus = 'synced';
+    }
+  }
+
+  syncStatusState = {
+    status: nextStatus,
+    label: SYNC_STATUS_LABELS[nextStatus] || SYNC_STATUS_LABELS.local,
+    user: currentUser
+      ? {
+          uid: currentUser.uid,
+          email: currentUser.email || '',
+          displayName: currentUser.displayName || '',
+        }
+      : null,
+    configured: isFirebaseConfigured(),
+    pendingSync: meta.pendingSync,
+    lastSyncedAt: meta.lastSyncedAt,
+  };
+
+  if (typeof syncCallbacks.onStatusChange === 'function') {
+    syncCallbacks.onStatusChange({ ...syncStatusState });
+  }
+}
+
+export function getSyncInfo() {
+  return { ...syncStatusState };
+}
+
+function readLocalStateRaw() {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    return raw ? migrateData(JSON.parse(raw)) : createEmptyState();
+  } catch {
+    return createEmptyState();
+  }
+}
+
+async function ensureFirebaseInitialized() {
+  if (!isFirebaseConfigured()) {
+    return null;
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return null;
+  }
+  if (firebaseApp && firebaseAuth && firebaseDb) {
+    return { app: firebaseApp, auth: firebaseAuth, db: firebaseDb, mods: firebaseModules };
+  }
+  if (firebaseInitPromise) {
+    return firebaseInitPromise;
+  }
+
+  firebaseInitPromise = (async () => {
+    try {
+      const base = `https://www.gstatic.com/firebasejs/${FIREBASE_SDK_VERSION}`;
+      const [appMod, authMod, fsMod] = await Promise.all([
+        import(`${base}/firebase-app.js`),
+        import(`${base}/firebase-auth.js`),
+        import(`${base}/firebase-firestore.js`),
+      ]);
+
+      firebaseModules = { appMod, authMod, fsMod };
+      firebaseApp = appMod.getApps().length ? appMod.getApp() : appMod.initializeApp(FIREBASE_CONFIG);
+      firebaseAuth = authMod.getAuth(firebaseApp);
+      firebaseDb = fsMod.getFirestore(firebaseApp);
+
+      authMod.onAuthStateChanged(firebaseAuth, (user) => {
+        handleAuthStateChange(user);
+      });
+
+      return { app: firebaseApp, auth: firebaseAuth, db: firebaseDb, mods: firebaseModules };
+    } catch (err) {
+      firebaseInitPromise = null;
+      console.warn('Firebase SDK could not be loaded (continuing in local mode):', err);
+      emitSyncStatus(navigator.onLine === false ? 'offline' : 'error');
+      return null;
+    }
+  })();
+
+  return firebaseInitPromise;
+}
+
+function getUserDocRef(uid) {
+  const { fsMod } = firebaseModules;
+  return fsMod.doc(firebaseDb, 'users', uid, 'kosmo', 'dashboard');
+}
+
+async function pushStateToCloud(stateToPush) {
+  if (!currentUser || !firebaseDb || !firebaseModules) return false;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    writeSyncMeta({ pendingSync: true });
+    emitSyncStatus('offline');
+    return false;
+  }
+
+  const migrated = migrateData(stateToPush);
+  const writeToken = `${CLIENT_INSTANCE_ID}:${Date.now()}`;
+  const payload = {
+    schemaVersion: migrated.schemaVersion,
+    settings: migrated.settings,
+    streak: migrated.streak,
+    tasks: migrated.tasks,
+    library: migrated.library,
+    meta: {
+      ...migrated.meta,
+      syncedAt: new Date().toISOString(),
+      clientWriteId: writeToken,
+    },
+  };
+
+  const payloadBytes = new Blob([JSON.stringify(payload)]).size;
+  if (payloadBytes > MAX_FIRESTORE_DOC_BYTES) {
+    emitSyncStatus('error');
+    if (typeof syncCallbacks.onNotice === 'function') {
+      syncCallbacks.onNotice(
+        'Cloud sync skipped: dataset exceeds Firestore 1 MB document limit. Remove older uploaded images or export a backup.',
+        'error'
+      );
+    }
+    return false;
+  }
+
+  syncInFlight = true;
+  emitSyncStatus('syncing');
+
+  try {
+    lastWriteToken = writeToken;
+    const { fsMod } = firebaseModules;
+    await fsMod.setDoc(getUserDocRef(currentUser.uid), payload);
+    syncInFlight = false;
+    writeSyncMeta({ pendingSync: false, lastSyncedAt: payload.meta.syncedAt });
+    emitSyncStatus('synced');
+    return true;
+  } catch (err) {
+    syncInFlight = false;
+    writeSyncMeta({ pendingSync: true });
+    const offlineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+    emitSyncStatus(offlineNow ? 'offline' : 'error');
+    console.warn('Cloud push deferred (saved locally):', err);
+    return false;
+  }
+}
+
+export function queueCloudSync(stateSnapshot) {
+  latestQueuedState = stateSnapshot;
+  if (!currentUser) {
+    emitSyncStatus();
+    return;
+  }
+
+  writeSyncMeta({ pendingSync: true });
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    emitSyncStatus('offline');
+    return;
+  }
+
+  emitSyncStatus('syncing');
+  if (syncDebounceTimer) clearTimeout(syncDebounceTimer);
+  syncDebounceTimer = setTimeout(() => {
+    syncDebounceTimer = null;
+    const target = latestQueuedState || readLocalStateRaw();
+    pushStateToCloud(target);
+  }, SYNC_DEBOUNCE_MS);
+}
+
+export async function flushPendingSync() {
+  if (!currentUser) {
+    emitSyncStatus();
+    return false;
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    emitSyncStatus('offline');
+    return false;
+  }
+  if (syncDebounceTimer) {
+    clearTimeout(syncDebounceTimer);
+    syncDebounceTimer = null;
+  }
+  const latestLocal = latestQueuedState || readLocalStateRaw();
+  return pushStateToCloud(latestLocal);
+}
+
+function detachSnapshotListener() {
+  if (typeof unsubscribeSnapshot === 'function') {
+    unsubscribeSnapshot();
+    unsubscribeSnapshot = null;
+  }
+}
+
+async function handleAuthStateChange(user) {
+  detachSnapshotListener();
+  currentUser = user || null;
+
+  if (!currentUser) {
+    emitSyncStatus();
+    return;
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    emitSyncStatus('offline');
+    return;
+  }
+
+  // First sign-in / session resume: non-destructive merge of local + cloud state
+  syncInFlight = true;
+  emitSyncStatus('syncing');
+
+  try {
+    const { fsMod } = firebaseModules;
+    const docRef = getUserDocRef(currentUser.uid);
+    const localState = readLocalStateRaw();
+    const snap = await fsMod.getDoc(docRef);
+
+    let finalState = localState;
+    let shouldPushCloud = true;
+
+    if (snap.exists()) {
+      const cloudMigrated = migrateData(snap.data());
+      finalState = mergeStates(localState, cloudMigrated);
+
+      const localChanged = buildDataFingerprint(finalState) !== buildDataFingerprint(localState);
+      const cloudNeedsUpdate =
+        buildDataFingerprint(finalState) !== buildDataFingerprint(cloudMigrated) || readSyncMeta().pendingSync;
+      shouldPushCloud = cloudNeedsUpdate;
+
+      if (localChanged) {
+        saveState(finalState, { skipCloudQueue: true });
+        if (typeof syncCallbacks.onStateChange === 'function') {
+          syncCallbacks.onStateChange(finalState);
+        }
+      }
+    }
+
+    syncInFlight = false;
+
+    if (shouldPushCloud) {
+      await pushStateToCloud(finalState);
+    } else {
+      writeSyncMeta({ pendingSync: false, lastSyncedAt: new Date().toISOString() });
+      emitSyncStatus('synced');
+    }
+
+    // Attach real-time listener for incoming edits from other devices (Android <-> Windows)
+    unsubscribeSnapshot = fsMod.onSnapshot(
+      docRef,
+      (liveSnap) => {
+        if (!liveSnap.exists()) return;
+        if (liveSnap.metadata && liveSnap.metadata.hasPendingWrites) return;
+
+        const rawRemote = liveSnap.data();
+        if (rawRemote?.meta?.clientWriteId && rawRemote.meta.clientWriteId === lastWriteToken) {
+          return;
+        }
+
+        const remoteMigrated = migrateData(rawRemote);
+        const currentLocal = readLocalStateRaw();
+        const merged = mergeStates(currentLocal, remoteMigrated);
+
+        if (buildDataFingerprint(merged) !== buildDataFingerprint(currentLocal)) {
+          saveState(merged, { skipCloudQueue: true });
+          if (typeof syncCallbacks.onStateChange === 'function') {
+            syncCallbacks.onStateChange(merged);
+          }
+        }
+
+        // If local had newer offline edits that won the merge, push merged state back up
+        if (buildDataFingerprint(merged) !== buildDataFingerprint(remoteMigrated)) {
+          queueCloudSync(merged);
+        } else {
+          writeSyncMeta({ pendingSync: false, lastSyncedAt: new Date().toISOString() });
+          emitSyncStatus('synced');
+        }
+      },
+      (err) => {
+        console.warn('Firestore snapshot listener paused:', err);
+        emitSyncStatus(navigator.onLine === false ? 'offline' : 'error');
+      }
+    );
+  } catch (err) {
+    syncInFlight = false;
+    console.warn('Initial cloud sync merge failed (local data preserved):', err);
+    emitSyncStatus(navigator.onLine === false ? 'offline' : 'error');
+  }
+}
+
+export async function signInWithGoogle() {
+  if (!isFirebaseConfigured()) {
+    return {
+      ok: false,
+      error: 'Cloud sync is not configured yet. Add your Firebase Web config to config.js (see README.md).',
+    };
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {
+      ok: false,
+      error: 'You are currently offline. Connect to the internet to sign in with Google.',
+    };
+  }
+
+  emitSyncStatus('syncing');
+  const fb = await ensureFirebaseInitialized();
+  if (!fb) {
+    return { ok: false, error: 'Could not initialize Firebase Auth. Check your config.js values.' };
+  }
+
+  const { authMod } = fb.mods;
+  const provider = new authMod.GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+
+  try {
+    await authMod.signInWithPopup(fb.auth, provider);
+    return { ok: true };
+  } catch (err) {
+    if (err && (err.code === 'auth/popup-blocked' || err.code === 'auth/operation-not-supported-in-this-environment')) {
+      try {
+        await authMod.signInWithRedirect(fb.auth, provider);
+        return { ok: true };
+      } catch (redirectErr) {
+        emitSyncStatus('error');
+        return { ok: false, error: redirectErr?.message || 'Google Sign-In redirect failed.' };
+      }
+    }
+    emitSyncStatus();
+    if (err && err.code === 'auth/popup-closed-by-user') {
+      return { ok: false, error: 'Sign-in cancelled.' };
+    }
+    return { ok: false, error: err?.message || 'Google Sign-In failed.' };
+  }
+}
+
+export async function signOutCloud() {
+  detachSnapshotListener();
+  if (syncDebounceTimer) {
+    clearTimeout(syncDebounceTimer);
+    syncDebounceTimer = null;
+  }
+  if (firebaseAuth && firebaseModules) {
+    try {
+      await firebaseModules.authMod.signOut(firebaseAuth);
+    } catch (err) {
+      console.warn('Sign out warning:', err);
+    }
+  }
+  currentUser = null;
+  writeSyncMeta({ pendingSync: false });
+  emitSyncStatus();
+  return { ok: true };
+}
+
+/**
+ * Initializes offline/online queue listeners, cross-tab storage sync, and
+ * lazy Firebase Auth/Firestore sync when ./config.js is configured.
+ * @param {{ onStateChange?: Function, onStatusChange?: Function, onNotice?: Function }} handlers
+ */
+export function initCloudSync(handlers = {}) {
+  syncCallbacks = {
+    onStateChange: handlers.onStateChange || null,
+    onStatusChange: handlers.onStatusChange || null,
+    onNotice: handlers.onNotice || null,
+  };
+
+  window.addEventListener('offline', () => {
+    emitSyncStatus('offline');
+  });
+
+  window.addEventListener('online', async () => {
+    if (isFirebaseConfigured() && !firebaseApp) {
+      await ensureFirebaseInitialized();
+    }
+    if (currentUser && readSyncMeta().pendingSync) {
+      await flushPendingSync();
+    } else {
+      emitSyncStatus();
+    }
+  });
+
+  // Live cross-tab localStorage synchronization on the same browser
+  window.addEventListener('storage', (event) => {
+    if (event.key !== STORAGE_KEY || !event.newValue) return;
+    try {
+      const incoming = migrateData(JSON.parse(event.newValue));
+      if (typeof syncCallbacks.onStateChange === 'function') {
+        syncCallbacks.onStateChange(incoming);
+      }
+    } catch {
+      // Ignore malformed external writes
+    }
+  });
+
+  emitSyncStatus();
+
+  if (isFirebaseConfigured() && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+    ensureFirebaseInitialized();
+  }
 }
 
 /**

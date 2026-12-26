@@ -12,7 +12,8 @@ desktop.ini
 # Local environment & logs
 .env
 .env.local
+config.local.js
 *.log
 
-# Optional local tooling caches (never ignore PWA or frontend assets)
+# Optional local tooling caches (never ignore PWA, config.js, or frontend assets)
 node_modules/

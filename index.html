@@ -58,13 +58,25 @@
         </div>
       </div>
 
-      <!-- Quiet Greeting, Local Date & Day-Time Progress Hairline -->
+      <!-- Quiet Greeting, Local Date, Sync Status & Day-Time Progress Hairline -->
       <div class="header-rhythm-block">
-        <p class="ambient-meta-line">
-          <span id="greeting-text" class="greeting-inline">Good day</span>
-          <span class="meta-sep" aria-hidden="true">·</span>
-          <span id="date-text" class="date-inline">Loading…</span>
-        </p>
+        <div class="header-meta-row">
+          <p class="ambient-meta-line">
+            <span id="greeting-text" class="greeting-inline">Good day</span>
+            <span class="meta-sep" aria-hidden="true">·</span>
+            <span id="date-text" class="date-inline">Loading…</span>
+          </p>
+          <button
+            type="button"
+            id="header-sync-status"
+            class="sync-status-pill"
+            data-sync-state="local"
+            title="Cloud sync status — click to open Settings"
+          >
+            <span class="sync-dot" aria-hidden="true"></span>
+            <span id="header-sync-label">Local Only</span>
+          </button>
+        </div>
         <div class="day-progress-wrap" aria-label="Local day progress">
           <div class="day-progress-track" role="progressbar" id="day-progress-bar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
             <div id="day-progress-fill" class="day-progress-fill"></div>
@@ -387,6 +399,26 @@
         </div>
       </section>
 
+      <section class="drawer-section" id="sync-section">
+        <div class="drawer-section-head">
+          <h3 class="drawer-section-title">Cloud Sync</h3>
+          <span id="drawer-sync-status" class="sync-status-pill is-static" data-sync-state="local">
+            <span class="sync-dot" aria-hidden="true"></span>
+            <span id="drawer-sync-label">Local Only</span>
+          </span>
+        </div>
+        <p id="sync-account-text" class="drawer-help">
+          Sign in with Google to sync tasks, library items, and streaks across Windows and Android.
+        </p>
+        <div class="drawer-btn-stack">
+          <button type="button" id="google-signin-btn" class="primary-btn">Sign in with Google</button>
+          <div id="sync-signed-in-actions" class="drawer-btn-row" hidden>
+            <button type="button" id="sync-now-btn" class="secondary-btn btn-sm">Sync Now</button>
+            <button type="button" id="google-signout-btn" class="ghost-btn btn-sm">Sign Out</button>
+          </div>
+        </div>
+      </section>
+
       <section class="drawer-section">
         <h3 class="drawer-section-title">Backup &amp; Portability</h3>
         <p class="drawer-help">Export all tasks, library items, streak history, and settings as a versioned JSON file.</p>
@@ -405,7 +437,7 @@
         <div class="drawer-btn-stack">
           <button type="button" id="clear-completed-btn" class="ghost-btn">Archive Completed Tasks</button>
         </div>
-        <p class="version-meta">Kosmo • PWA v1.2.0 • Schema v1</p>
+        <p class="version-meta">Kosmo • PWA v1.3.0 • Schema v1</p>
       </section>
     </div>
   </aside>
